@@ -1,0 +1,218 @@
+# Every `ports:` entry below is bound to 127.0.0.1 explicitly, not left as
+# bare "hostPort:containerPort" (which Docker binds to 0.0.0.0 -- every
+# interface on the machine -- by default). This stack has no auth worth
+# trusting (admin/admin, minioadmin/minioadmin) and is meant to be reachable
+# from this machine only, not your LAN. Add a host IP to any new published
+# port you add, or it's silently reachable from your network.
+
+x-airflow-common: &airflow-common
+  build:
+    context: ./docker/airflow
+  user: "${AIRFLOW_UID:-50000}:0"
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    # Spark standalone cluster, submitted from the Airflow container in client mode
+    # (pyspark's pip install ships a spark-submit binary, no full Spark install needed here).
+    #
+    # This is Airflow's JSON connection format, not the more common URI format
+    # (spark://host:port?...), deliberately: apache-airflow-providers-apache-spark's
+    # SparkSubmitHook builds --master as a dumb f"{conn.host}:{conn.port}" string
+    # with no scheme re-added (confirmed by reading the actual installed 4.11.x
+    # source -- this was fixed in a much later major version, not present here).
+    # A URI-format connection strips the "spark://" into conn_type during parsing,
+    # leaving conn.host as just "spark-master" -- so --master ends up as
+    # "spark-master:7077" with no scheme, which spark-submit rejects. JSON format
+    # doesn't do any scheme-splitting, so `host` can just literally contain the
+    # scheme text, and the same dumb concatenation produces the right thing:
+    # "spark://spark-master:7077".
+    AIRFLOW_CONN_SPARK_DEFAULT: '{"conn_type": "spark", "host": "spark://spark-master", "port": 7077, "extra": {"deploy-mode": "client"}}'
+    # Same JSON-format lesson applied here: HttpHook._set_base_url() only uses
+    # https:// if `host` already contains "://" OR the connection's `schema`
+    # field (not conn_type!) is set to "https" -- a plain URI-format value
+    # like "https://d37ci6vzurychx.cloudfront.net" would parse into
+    # conn_type="https" (unused by the hook) and host="d37ci6vzurychx.cloudfront.net"
+    # with no scheme, silently falling back to plain http://. Verified against
+    # the actual installed apache-airflow-providers-http==5.2.2 source.
+    AIRFLOW_CONN_TLC_CLOUDFRONT: '{"conn_type": "http", "host": "https://d37ci6vzurychx.cloudfront.net"}'
+    # MinIO acts as the S3-compatible object store for the bronze/silver/gold lake
+    MINIO_ENDPOINT: http://minio:9000
+    MINIO_ACCESS_KEY: minioadmin
+    MINIO_SECRET_KEY: minioadmin
+    LAKE_BUCKET: lake
+    # `warehouse` is the gold-layer Postgres database silver_to_gold.py loads
+    # into -- same Postgres instance as Airflow's own metadata DB, different
+    # database. Reusing the airflow/airflow role here is fine for local
+    # learning; a real deployment would use a role scoped to just `warehouse`.
+    WAREHOUSE_DB_HOST: postgres
+    WAREHOUSE_DB_PORT: '5432'
+    WAREHOUSE_DB_NAME: warehouse
+    WAREHOUSE_DB_USER: airflow
+    WAREHOUSE_DB_PASSWORD: airflow
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./spark_jobs:/opt/airflow/spark_jobs
+    - ./logs:/opt/airflow/logs
+    - ./plugins:/opt/airflow/plugins
+    # Shared with spark-master/spark-worker at the same path: the driver (this
+    # container) downloads source files here, and Spark executors on the worker
+    # need to see the same path to read them. See README "Phase 1 gotcha".
+    - ./spark_data:/opt/spark_data
+    # Bind mount, not a named volume, deliberately: a fresh named volume is
+    # created owned by root:root 0755, which the non-root airflow container
+    # (user: 50000:0 above) can't write into -- Ivy would fail trying to
+    # create its cache dir there (java.io.FileNotFoundException, Java's
+    # confusing way of reporting "permission denied creating this file").
+    # A bind mount to a host folder doesn't have that problem here, same as
+    # ./logs and ./spark_data above.
+    - ./ivy_cache:/home/airflow/.ivy2
+    # Committed reference data (NYC TLC's zone-id -> borough/zone lookup),
+    # not something downloaded at runtime -- read-only is enough here.
+    - ./reference:/opt/reference:ro
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres-init:/docker-entrypoint-initdb.d
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: minio/minio:latest
+    # List form, not a plain string: a string command gets word-split by
+    # Compose before exec'ing, and embedded quote characters (around ":9001")
+    # in an unquoted YAML scalar are kept as literal text, not stripped like
+    # a real shell would -- list form sidesteps that entirely, each element
+    # is used verbatim as one argument.
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # One-shot: creates the "lake" bucket (bronze/silver/gold live under prefixes in it),
+  # then exits. Safe to re-run; --ignore-existing makes it idempotent.
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    # A one-element list, not a plain multi-word string: with an array
+    # entrypoint, Docker appends this command's argv after it verbatim. A
+    # string here gets word-split into many elements first, so `-c` (which
+    # takes exactly one argument, the script) only ever sees the *first*
+    # word ("mc") -- everything else silently becomes unused positional
+    # parameters, and the container just runs bare `mc` with no arguments
+    # (which prints its own command-reference help and exits). Wrapping the
+    # whole script as one list item keeps it a single argv element.
+    command:
+      - |
+        mc alias set local http://minio:9000 minioadmin minioadmin &&
+        mc mb --ignore-existing local/lake
+
+  # Official Apache Spark image (not Bitnami -- Broadcom stopped publishing
+  # pinned historical version tags for bitnami/* on Docker Hub in 2025, only
+  # "latest" remains free there). This image is built for Kubernetes driver/
+  # executor pods, but its entrypoint passes unrecognized commands straight
+  # through, so invoking spark-class directly gets us a plain standalone
+  # master/worker.
+  spark-master:
+    image: apache/spark:3.5.9
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master", "--host", "spark-master"]
+    ports:
+      - "127.0.0.1:8080:8080" # Spark master UI
+      - "127.0.0.1:7077:7077" # submit endpoint
+    volumes:
+      - ./spark_data:/opt/spark_data
+      - ./reference:/opt/reference:ro
+
+  spark-worker:
+    image: apache/spark:3.5.9
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077", "--cores", "2", "--memory", "2g", "--webui-port", "8081"]
+    depends_on:
+      - spark-master
+    ports:
+      - "127.0.0.1:8081:8081" # Spark worker UI
+    volumes:
+      - ./spark_data:/opt/spark_data
+      - ./reference:/opt/reference:ro
+
+  # One-shot: runs Airflow's DB migrations and creates the admin user, then exits.
+  airflow-init:
+    <<: *airflow-common
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate
+        airflow users create \
+          --username admin --password admin \
+          --firstname Admin --lastname User \
+          --role Admin --email admin@example.com || true
+
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    ports:
+      - "127.0.0.1:8090:8080"
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  # On-demand SQL shell for querying the lake's Parquet files directly, no
+  # server or loading step required. Not started by `docker compose up`
+  # (profiles: tools excludes it) -- launch it yourself with:
+  #   docker compose run --rm duckdb
+  # `profiles` is ignored by `run`, so this still works, and its `minio`
+  # dependency (unprofiled) is started automatically if not already up.
+  duckdb:
+    image: duckdb/duckdb:1.5.5
+    profiles: ["tools"]
+    depends_on:
+      minio:
+        condition: service_healthy
+    working_dir: /workspace
+    command: ["duckdb", "/workspace/warehouse.duckdb", "-init", "/workspace/init.sql"]
+    volumes:
+      - ./duckdb:/workspace
+
+volumes:
+  postgres_data:
+  minio_data:

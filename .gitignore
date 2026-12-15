@@ -1,0 +1,34 @@
+# Airflow runtime artifacts
+logs/*
+!logs/.gitkeep
+plugins/*
+!plugins/.gitkeep
+
+# Spark shared landing zone (downloaded source files live here, not in git)
+spark_data/*
+!spark_data/.gitkeep
+
+# Ivy's resolved-package cache (bind-mounted so the non-root airflow
+# container can write to it -- see docker-compose.yml)
+ivy_cache/*
+!ivy_cache/.gitkeep
+
+# DuckDB local warehouse file -- binary, regenerated from the lake on demand
+duckdb/*.duckdb
+duckdb/*.duckdb.wal
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Env
+.env
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local compose overrides
+docker-compose.override.yml

@@ -1,0 +1,5 @@
+apache-airflow-providers-apache-spark>=4.1.0,<5.0.0
+pyspark==3.5.9
+# silver_to_gold.py uses this directly (not via Spark) for the small,
+# transactional CREATE TABLE / DELETE step -- see its docstring for why.
+psycopg2-binary>=2.9,<3.0
